@@ -3,7 +3,7 @@ import { Outlet } from 'react-router-dom';
 import { ShieldAlert, Key, ArrowRight, Lock, ExternalLink, Loader2, ChevronDown, ChevronUp } from 'lucide-react';
 import { Sidebar } from './Sidebar';
 import { Header } from './Header';
-import { exchangeAuthCode, getCurrentUser } from '../../api/auth';
+import { exchangeAuthCode, getCurrentUser, clearAuthStorage } from '../../api/auth';
 import { Card } from '../common/Card';
 import { Button } from '../common/Button';
 
@@ -101,12 +101,7 @@ export const AppLayout: React.FC = () => {
           })
           .catch((err) => {
             console.warn('[Auth] Stored session validation failed:', err);
-            localStorage.removeItem('auth_token');
-            localStorage.removeItem('token');
-            localStorage.removeItem('user_id');
-            localStorage.removeItem('user_name');
-            localStorage.removeItem('user_email');
-            localStorage.removeItem('user_profile');
+            clearAuthStorage();
             setIsAuthenticated(false);
             setAuthError('You are not authorised to enter. Session has expired.');
           })

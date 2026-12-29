@@ -24,6 +24,7 @@ from services.patchcore_service import (
     resolve_checkpoint_path
 )
 from services.notification_service import create_model_build_notification
+from api.deps import build_tenant_filter, tenant_fields
 
 
 
@@ -152,9 +153,15 @@ def sync_model_usability_status(db: Database, doc: Dict[str, Any]) -> Dict[str, 
         return doc
 
 
-def validate_and_parse_group_id(db: Database, group_id: Optional[str]) -> Optional[ObjectId]:
+def validate_and_parse_group_id(
+    db: Database,
+    group_id: Optional[str],
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Optional[ObjectId]:
     """
-    Validates group_id format and checks group existence in model_groups.
+    Validates group_id format and checks group existence in model_groups within tenant scope.
     Returns ObjectId or None.
     """
     if group_id is None:
@@ -170,7 +177,8 @@ def validate_and_parse_group_id(db: Database, group_id: Optional[str]) -> Option
         raise HTTPException(status_code=400, detail=f"Invalid group_id format '{group_id_str}'.")
 
     group_obj_id = ObjectId(group_id_str)
-    group_doc = db.ad_models.find_one({"_id": group_obj_id, "is_group": True})
+    tenant_clause = build_tenant_filter(user_id=user_id, company_id=company_id, workspace_id=workspace_id)
+    group_doc = db.ad_models.find_one({**tenant_clause, "_id": group_obj_id, "is_group": True})
     if not group_doc:
         raise HTTPException(status_code=404, detail=f"Model group with ID '{group_id_str}' not found.")
 
@@ -180,16 +188,24 @@ def validate_and_parse_group_id(db: Database, group_id: Optional[str]) -> Option
 def create_model(
     db: Database,
     name: str,
-    user_id: Optional[str] = "usr_default",
+    user_id: Optional[str] = None,
     description: Optional[str] = None,
     domain: Optional[str] = None,
-    group_id: Optional[str] = None
+    group_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Creates a new model in draft status."""
     if not name or not name.strip():
         raise HTTPException(status_code=400, detail="Model name is required.")
 
-    parsed_group_id = validate_and_parse_group_id(db, group_id)
+    parsed_group_id = validate_and_parse_group_id(
+        db,
+        group_id,
+        user_id=user_id,
+        company_id=company_id,
+        workspace_id=workspace_id,
+    )
 
     doc = ModelSchema(
         name=name.strip(),
@@ -206,21 +222,28 @@ def create_model(
     )
 
     data = doc.model_dump()
-    data["user_id"] = user_id or "usr_default"
+    data.update(tenant_fields(user_id=user_id, company_id=company_id, workspace_id=workspace_id))
     res = db.ad_models.insert_one(data)
-    return clean_mongo_doc(get_model(db, str(res.inserted_id), user_id=user_id))
+    return clean_mongo_doc(
+        get_model(db, str(res.inserted_id), user_id=user_id, company_id=company_id, workspace_id=workspace_id)
+    )
 
 
-def get_models(db: Database, user_id: Optional[str] = "usr_default") -> List[Dict[str, Any]]:
-    """Returns all models (excluding deleted) for the given user_id sorted by updated_at DESC."""
+def get_models(
+    db: Database,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Returns all models (excluding deleted) for the given tenant scope sorted by updated_at DESC."""
     try:
-        user_filter = {"$or": [{"user_id": "usr_default"}, {"user_id": {"$exists": False}}]} if (not user_id or user_id == "usr_default") else {"user_id": user_id}
+        tenant_clause = build_tenant_filter(user_id=user_id, company_id=company_id, workspace_id=workspace_id)
         query = {
             "name": {"$exists": True},
             "status": {"$ne": "deleted"},
             "is_group": {"$ne": True},
             "model_id": {"$exists": False},
-            **user_filter
+            **tenant_clause
         }
         cursor = list(db.ad_models.find(query).sort("updated_at", -1))
 
@@ -228,7 +251,7 @@ def get_models(db: Database, user_id: Optional[str] = "usr_default") -> List[Dic
         groups_map = {}
         if group_ids:
             try:
-                groups_cursor = db.ad_models.find({"_id": {"$in": group_ids}, "is_group": True})
+                groups_cursor = db.ad_models.find({**tenant_clause, "_id": {"$in": group_ids}, "is_group": True})
                 for g in groups_cursor:
                     groups_map[str(g["_id"])] = {
                         "id": str(g["_id"]),
@@ -265,28 +288,28 @@ def get_models(db: Database, user_id: Optional[str] = "usr_default") -> List[Dic
         return []
 
 
-def get_model(db: Database, model_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
-    """Returns model by ID or raises 404 if not found, deleted, or owned by another user."""
+def get_model(
+    db: Database,
+    model_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Returns model by ID or raises 404 if not found, deleted, or outside tenant scope."""
     if not ObjectId.is_valid(model_id):
         raise HTTPException(status_code=400, detail=f"Invalid model_id format '{model_id}'.")
 
-    query = {"_id": ObjectId(model_id), "status": {"$ne": "deleted"}, "is_group": {"$ne": True}}
-    if user_id:
-        if user_id == "usr_default":
-            query["$or"] = [{"user_id": "usr_default"}, {"user_id": {"$exists": False}}]
-        else:
-            query["$or"] = [{"user_id": user_id}, {"user_id": "usr_default"}, {"user_id": {"$exists": False}}]
+    tenant_clause = build_tenant_filter(user_id=user_id, company_id=company_id, workspace_id=workspace_id)
+    query = {
+        "_id": ObjectId(model_id),
+        "status": {"$ne": "deleted"},
+        "is_group": {"$ne": True},
+        **tenant_clause,
+    }
 
     doc = db.ad_models.find_one(query)
     if not doc and "models" in db.list_collection_names():
         doc = db.models.find_one(query)
-
-    # Fallback to model lookup by ID even if user_id was set on another account (shared/base model support)
-    if not doc:
-        base_query = {"_id": ObjectId(model_id), "status": {"$ne": "deleted"}, "is_group": {"$ne": True}}
-        doc = db.ad_models.find_one(base_query)
-        if not doc and "models" in db.list_collection_names():
-            doc = db.models.find_one(base_query)
 
     if not doc:
         raise HTTPException(status_code=404, detail=f"Model with ID '{model_id}' not found.")
@@ -301,7 +324,7 @@ def get_model(db: Database, model_id: str, user_id: Optional[str] = None) -> Dic
     g_id = str(doc["group_id"]) if doc.get("group_id") else None
     doc["group_id"] = g_id
     if g_id and ObjectId.is_valid(g_id):
-        g_doc = db.ad_models.find_one({"_id": ObjectId(g_id)})
+        g_doc = db.ad_models.find_one({**tenant_clause, "_id": ObjectId(g_id)})
         doc["group"] = {
             "id": str(g_doc["_id"]),
             "name": g_doc.get("name", ""),
@@ -320,10 +343,12 @@ def update_model(
     name: Optional[str] = None,
     description: Optional[str] = None,
     domain: Optional[str] = None,
-    group_id: Optional[Any] = ...  # Use Ellipsis default to distinguish omitted from explicit None
+    group_id: Optional[Any] = ...,  # Use Ellipsis default to distinguish omitted from explicit None
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Updates model metadata (name, description, domain, group_id)."""
-    model = get_model(db, model_id, user_id=user_id)  # Validates 404 if missing or deleted
+    model = get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)  # Validates 404 if missing or deleted
 
     updates: Dict[str, Any] = {"updated_at": datetime.now(timezone.utc)}
 
@@ -339,19 +364,27 @@ def update_model(
         updates["domain"] = domain.strip() if domain and domain.strip() else None
 
     if group_id is not ...:
-        parsed_group_id = validate_and_parse_group_id(db, group_id)
+        parsed_group_id = validate_and_parse_group_id(
+            db, group_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id
+        )
         updates["group_id"] = parsed_group_id
 
     db.ad_models.update_one({"_id": ObjectId(model_id)}, {"$set": updates})
-    return get_model(db, model_id)
+    return get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
 
-def activate_model(db: Database, model_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+def activate_model(
+    db: Database,
+    model_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Validates model usability criteria and sets model.status = 'active'.
     Raises HTTP 400 with a detailed explanation if validation fails.
     """
-    model = get_model(db, model_id, user_id=user_id)
+    model = get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     is_valid, error_msg = validate_model_artifacts_and_version(db, model)
     if not is_valid:
@@ -372,15 +405,21 @@ def activate_model(db: Database, model_id: str, user_id: Optional[str] = None) -
         }}
     )
 
-    return get_model(db, model_id, user_id=user_id)
+    return get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
 
-def deactivate_model(db: Database, model_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+def deactivate_model(
+    db: Database,
+    model_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Sets model.status = 'inactive' without deleting or modifying any
     versions, references, artifacts, thresholds, or history. Safe and reversible.
     """
-    model = get_model(db, model_id, user_id=user_id)
+    model = get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     db.ad_models.update_one(
         {"_id": ObjectId(model_id)},
@@ -390,12 +429,19 @@ def deactivate_model(db: Database, model_id: str, user_id: Optional[str] = None)
         }}
     )
 
-    return get_model(db, model_id, user_id=user_id)
+    return get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
 
-def add_reference_images(db: Database, model_id: str, files: List[UploadFile], user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+def add_reference_images(
+    db: Database,
+    model_id: str,
+    files: List[UploadFile],
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Uploads GOOD reference images for a model."""
-    model = get_model(db, model_id, user_id=user_id)
+    model = get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     if not files or len(files) == 0:
         raise HTTPException(status_code=400, detail="No files provided for reference upload.")
@@ -419,7 +465,7 @@ def add_reference_images(db: Database, model_id: str, files: List[UploadFile], u
         )
 
         data = ref_doc.model_dump()
-        data["user_id"] = user_id or "usr_default"
+        data.update(tenant_fields(user_id=user_id, company_id=company_id, workspace_id=workspace_id))
         res = db.ad_models.insert_one(data)
         data["id"] = str(res.inserted_id)
         data["_id"] = str(res.inserted_id)
@@ -437,9 +483,15 @@ def add_reference_images(db: Database, model_id: str, files: List[UploadFile], u
     return uploaded_records
 
 
-def get_reference_images(db: Database, model_id: str, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+def get_reference_images(
+    db: Database,
+    model_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Lists metadata for reference images of a model."""
-    get_model(db, model_id, user_id=user_id)  # Validate 404
+    get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)  # Validate 404
     cursor = db.ad_models.find({"model_id": ObjectId(model_id), "filename": {"$exists": True}}).sort("uploaded_at", -1)
     refs = []
     for doc in cursor:
@@ -451,9 +503,15 @@ def get_reference_images(db: Database, model_id: str, user_id: Optional[str] = N
     return refs
 
 
-def build_model_version(db: Database, model_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+def build_model_version(
+    db: Database,
+    model_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Builds a new PatchCore model version from uploaded GOOD reference images."""
-    model = get_model(db, model_id, user_id=user_id)
+    model = get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     # Fetch reference image docs — type stored as "good" (ReferenceImageSchema default) or legacy "reference_image"
     ref_cursor = list(db.ad_models.find({
@@ -494,7 +552,7 @@ def build_model_version(db: Database, model_id: str, user_id: Optional[str] = No
     )
 
     v_data = v_doc.model_dump()
-    v_data["user_id"] = user_id or "usr_default"
+    v_data.update(tenant_fields(user_id=user_id, company_id=company_id, workspace_id=workspace_id))
     v_res = db.ad_models.insert_one(v_data)
     version_id = v_res.inserted_id
 
@@ -591,9 +649,15 @@ def build_model_version(db: Database, model_id: str, user_id: Optional[str] = No
 
 
 
-def get_model_versions(db: Database, model_id: str, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+def get_model_versions(
+    db: Database,
+    model_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Returns all non-deleted versions for a model sorted newest first."""
-    get_model(db, model_id, user_id=user_id)  # Validate 404
+    get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)  # Validate 404
     m_obj_id = ObjectId(model_id) if ObjectId.is_valid(model_id) else model_id
     cursor = db.ad_models.find({
         "model_id": {"$in": [m_obj_id, str(model_id)]},
@@ -606,9 +670,16 @@ def get_model_versions(db: Database, model_id: str, user_id: Optional[str] = Non
     return versions
 
 
-def get_model_version(db: Database, model_id: str, version_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+def get_model_version(
+    db: Database,
+    model_id: str,
+    version_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Returns a specific model version by ID or raises 404 if not found or deleted."""
-    get_model(db, model_id, user_id=user_id)  # Validate model exists and not deleted
+    get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)  # Validate model exists and not deleted
     if not ObjectId.is_valid(version_id):
         raise HTTPException(status_code=400, detail=f"Invalid version_id format '{version_id}'.")
 
@@ -618,10 +689,7 @@ def get_model_version(db: Database, model_id: str, version_id: str, user_id: Opt
     doc = (
         db.ad_models.find_one({"_id": v_obj_id, "model_id": {"$in": [m_obj_id, str(model_id)]}, "status": {"$ne": "deleted"}}) or
         db.ad_model_versions.find_one({"_id": v_obj_id, "model_id": {"$in": [m_obj_id, str(model_id)]}, "status": {"$ne": "deleted"}}) or
-        (db.model_versions.find_one({"_id": v_obj_id, "model_id": {"$in": [m_obj_id, str(model_id)]}, "status": {"$ne": "deleted"}}) if "model_versions" in db.list_collection_names() else None) or
-        db.ad_models.find_one({"_id": v_obj_id, "status": {"$ne": "deleted"}}) or
-        db.ad_model_versions.find_one({"_id": v_obj_id, "status": {"$ne": "deleted"}}) or
-        (db.model_versions.find_one({"_id": v_obj_id, "status": {"$ne": "deleted"}}) if "model_versions" in db.list_collection_names() else None)
+        (db.model_versions.find_one({"_id": v_obj_id, "model_id": {"$in": [m_obj_id, str(model_id)]}, "status": {"$ne": "deleted"}}) if "model_versions" in db.list_collection_names() else None)
     )
     if not doc:
         raise HTTPException(status_code=404, detail=f"Version '{version_id}' for model '{model_id}' not found.")
@@ -629,14 +697,21 @@ def get_model_version(db: Database, model_id: str, version_id: str, user_id: Opt
     return clean_mongo_doc(doc)
 
 
-def delete_model_version(db: Database, model_id: str, version_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+def delete_model_version(
+    db: Database,
+    model_id: str,
+    version_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Deletes a specific model version by setting status='deleted' and purging disk ML artifacts.
     Active Version Guard: Rejects deletion if version is active_version_id of an active model (HTTP 400).
     Idempotent 404: Returns HTTP 404 if model or version is missing or already deleted.
     """
-    model = get_model(db, model_id, user_id=user_id)  # Raises 404 if missing or deleted
-    version = get_model_version(db, model_id, version_id, user_id=user_id)  # Raises 404 if missing or deleted
+    model = get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)  # Raises 404 if missing or deleted
+    version = get_model_version(db, model_id, version_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)  # Raises 404 if missing or deleted
 
     is_active_v = str(model.get("active_version_id")) == str(version_id)
     is_active_model = (model.get("status") or "").lower() == "active"
@@ -680,13 +755,19 @@ def delete_model_version(db: Database, model_id: str, version_id: str, user_id: 
     }
 
 
-def delete_model(db: Database, model_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+def delete_model(
+    db: Database,
+    model_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Soft-deletes a model and all associated versions, preserving historical inspection data.
     Purges physical storage folders for artifacts and references.
     Returns 404 consistently if model is already deleted or not found.
     """
-    model = get_model(db, model_id, user_id=user_id)  # Raises 404 if missing or already deleted
+    model = get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)  # Raises 404 if missing or already deleted
 
     # Mark model as deleted
     db.ad_models.update_one(
@@ -724,15 +805,28 @@ def delete_model(db: Database, model_id: str, user_id: Optional[str] = None) -> 
     }
 
 
-def archive_model(db: Database, model_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+def archive_model(
+    db: Database,
+    model_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Alias for delete_model to maintain backward compatibility."""
-    return delete_model(db, model_id, user_id=user_id)
+    return delete_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
 
-def activate_model_version(db: Database, model_id: str, version_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+def activate_model_version(
+    db: Database,
+    model_id: str,
+    version_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Activates a specific model version for the model."""
-    get_model(db, model_id, user_id=user_id)
-    v_doc = get_model_version(db, model_id, version_id, user_id=user_id)
+    get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
+    v_doc = get_model_version(db, model_id, version_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
     if v_doc.get("status") != "ready":
         raise HTTPException(status_code=400, detail=f"Version '{version_id}' is not in 'ready' status.")
 
@@ -745,17 +839,24 @@ def activate_model_version(db: Database, model_id: str, version_id: str, user_id
             "updated_at": datetime.now(timezone.utc)
         }}
     )
-    return get_model(db, model_id, user_id=user_id)
+    return get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
 
 # Alias for backwards compatibility
 activate_version = activate_model
 
 
-def get_version_reference_images(db: Database, model_id: str, version_id: str, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+def get_version_reference_images(
+    db: Database,
+    model_id: str,
+    version_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Lists exact reference images used to construct a specific model version."""
-    get_model(db, model_id, user_id=user_id)  # Validate 404
-    v_doc = get_model_version(db, model_id, version_id, user_id=user_id)
+    get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)  # Validate 404
+    v_doc = get_model_version(db, model_id, version_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     training_cfg = v_doc.get("training", {})
     ref_ids = training_cfg.get("reference_ids", [])
@@ -777,7 +878,14 @@ def get_version_reference_images(db: Database, model_id: str, version_id: str, u
     return refs
 
 
-def create_custom_threshold_version(db: Database, model_id: str, custom_threshold: float, user_id: Optional[str] = None) -> Dict[str, Any]:
+def create_custom_threshold_version(
+    db: Database,
+    model_id: str,
+    custom_threshold: float,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Creates a new immutable Model Version (N+1) with a user-supplied custom anomaly score threshold.
     Reuses existing checkpoint artifacts and reference image IDs without rebuilding PatchCore.
@@ -793,7 +901,7 @@ def create_custom_threshold_version(db: Database, model_id: str, custom_threshol
     ):
         raise HTTPException(status_code=400, detail="Threshold must be a finite positive numeric value greater than 0.")
 
-    model = get_model(db, model_id, user_id=user_id)
+    model = get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     # 2. Locate active version or latest valid parent version to copy detector config from
     parent_version = None
@@ -851,7 +959,7 @@ def create_custom_threshold_version(db: Database, model_id: str, custom_threshol
     )
 
     v_data = v_doc.model_dump()
-    v_data["user_id"] = user_id or "usr_default"
+    v_data.update(tenant_fields(user_id=user_id, company_id=company_id, workspace_id=workspace_id))
     v_res = db.ad_models.insert_one(v_data)
     new_version_id = v_res.inserted_id
 

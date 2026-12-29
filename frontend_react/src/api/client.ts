@@ -57,6 +57,9 @@ apiClient.interceptors.response.use(
       localStorage.removeItem('user_name');
       localStorage.removeItem('user_email');
       localStorage.removeItem('user_profile');
+      localStorage.removeItem('company_id');
+      localStorage.removeItem('workspace_id');
+      localStorage.removeItem('company_context');
       
       window.dispatchEvent(
         new CustomEvent('auth_unauthorized', {

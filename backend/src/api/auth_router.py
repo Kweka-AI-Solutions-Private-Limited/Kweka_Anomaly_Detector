@@ -9,19 +9,12 @@ import os
 import jwt
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any
-from fastapi import APIRouter, HTTPException, Depends, Request
+from fastapi import APIRouter, HTTPException, Depends, Request, BackgroundTasks
 from pydantic import BaseModel
 
-from api.deps import get_current_user_id
+from api.deps import get_current_user_id, get_jwt_secret, decode_and_verify_token, get_tenant_context, TenantContext, get_internal_api_key
 
 router = APIRouter(tags=["Authentication"])
-
-DEFAULT_SECRET_KEY = "MetSiq2G3wpDGnrtS5w6rBf17KnFZJRr"
-
-
-def get_jwt_secret() -> str:
-    """Returns JWT_SECRET_KEY from environment or fallback default."""
-    return os.getenv("JWT_SECRET_KEY") or DEFAULT_SECRET_KEY
 
 
 class ExchangeCodeRequest(BaseModel):
@@ -35,6 +28,9 @@ class AuthTokenResponse(BaseModel):
     token_type: str = "bearer"
     user_id: str
     user: Dict[str, Any]
+    company_id: Optional[str] = None
+    workspace_id: Optional[str] = None
+    company_context: Optional[Dict[str, Any]] = None
 
 
 def create_access_token(user_id: str, extra_payload: Optional[Dict[str, Any]] = None, expires_delta: Optional[timedelta] = None) -> str:
@@ -64,7 +60,15 @@ import base64
 import json
 import urllib.request
 
-CENTRAL_AUTH_VERIFY_URL = "https://kw-prototypes-service-238644809220.asia-south1.run.app/api/auth/exchange/verify"
+_KWEKA_ONE_BASE = (
+    os.getenv("KWEKA_ONE_URL")
+    or os.getenv("KWEKA_ONE_BASE_URL")
+    or "https://kweka-one-dev-238644809220.asia-south1.run.app"
+).strip().rstrip("/")
+CENTRAL_AUTH_VERIFY_URL = (
+    os.getenv("CENTRAL_AUTH_VERIFY_URL")
+    or f"{_KWEKA_ONE_BASE}/api/auth/exchange/verify"
+).strip()
 
 
 def verify_central_exchange_code(code_str: str) -> Optional[Dict[str, Any]]:
@@ -209,13 +213,41 @@ def extract_user_info_from_payload(payload: Dict[str, Any]) -> tuple[str, Dict[s
     return str(user_id) if user_id else "", metadata
 
 
+def _extract_tenant_claims(source: Dict[str, Any], user_obj: Optional[Dict[str, Any]] = None) -> tuple[Optional[str], Optional[str], Optional[Dict[str, Any]]]:
+    """Extracts company_id, workspace_id, and company_context from central auth or JWT payload."""
+    u = user_obj if isinstance(user_obj, dict) else {}
+    raw_ctx = source.get("company_context") or u.get("company_context")
+    ctx_dict: Dict[str, Any] = dict(raw_ctx) if isinstance(raw_ctx, dict) else {}
+
+    company_id = (
+        source.get("company_id")
+        or u.get("company_id")
+        or ctx_dict.get("company_id")
+    )
+    workspace_id = (
+        source.get("workspace_id")
+        or u.get("workspace_id")
+        or ctx_dict.get("workspace_id")
+    )
+
+    for key in ("company_name", "industry", "products", "return_url"):
+        if key not in ctx_dict or ctx_dict[key] is None:
+            val = source.get(key) if source.get(key) is not None else u.get(key)
+            if val is not None:
+                ctx_dict[key] = val
+
+    company_id_str = str(company_id).strip() if company_id else None
+    workspace_id_str = str(workspace_id).strip() if workspace_id else None
+    return company_id_str, workspace_id_str, (ctx_dict if ctx_dict else None)
+
+
 @router.post("/auth/exchange", response_model=AuthTokenResponse)
 @router.post("/auth/code", response_model=AuthTokenResponse)
 @router.post("/auth/login", response_model=AuthTokenResponse)
 def exchange_code(req: ExchangeCodeRequest):
     """
     Exchanges authorization code or JWT token for a session access token.
-    Validates code/token using JWT_SECRET_KEY and extracts user identity.
+    Validates code/token using JWT_SECRET_KEY and extracts user + tenant identity.
     Rejects unauthorized tokens with 401.
     """
     code_val = req.code or req.exchange_code or req.token
@@ -225,31 +257,28 @@ def exchange_code(req: ExchangeCodeRequest):
     code_str = code_val.strip()
     if code_str.startswith("Bearer "):
         code_str = code_str.split(" ", 1)[1].strip()
-    secret = get_jwt_secret()
     extracted_user_id = None
     user_metadata: Dict[str, Any] = {}
-    returned_access_token = None
+    company_id: Optional[str] = None
+    workspace_id: Optional[str] = None
+    company_context: Optional[Dict[str, Any]] = None
 
     # 1. Attempt central exchange verification (Kweka Prototypes Central Auth Service)
     central_res = verify_central_exchange_code(code_str)
-    if central_res:
-        returned_access_token = central_res.get("token") or central_res.get("access_token")
+    if central_res and isinstance(central_res, dict):
         u_obj = central_res.get("user") or {}
         if u_obj and isinstance(u_obj, dict):
             extracted_user_id, user_metadata = extract_user_info_from_payload(u_obj)
-        elif isinstance(central_res, dict):
+        else:
             extracted_user_id, user_metadata = extract_user_info_from_payload(central_res)
+        company_id, workspace_id, company_context = _extract_tenant_claims(central_res, u_obj)
 
     # 2. Attempt to decode and cryptographically verify code_str as a signed JWT token
     if not extracted_user_id:
         try:
-            payload = jwt.decode(
-                code_str,
-                secret,
-                algorithms=["HS256", "HS384", "HS512"],
-                options={"verify_signature": True, "verify_exp": True}
-            )
+            payload = decode_and_verify_token(code_str)
             extracted_user_id, user_metadata = extract_user_info_from_payload(payload)
+            company_id, workspace_id, company_context = _extract_tenant_claims(payload)
         except Exception:
             pass
 
@@ -264,36 +293,51 @@ def exchange_code(req: ExchangeCodeRequest):
     if "id" not in user_metadata or not user_metadata["id"]:
         user_metadata["id"] = user_id_clean
 
+    token_extra: Dict[str, Any] = dict(user_metadata)
+    if company_id:
+        token_extra["company_id"] = company_id
+        user_metadata["company_id"] = company_id
+    if workspace_id:
+        token_extra["workspace_id"] = workspace_id
+        user_metadata["workspace_id"] = workspace_id
+    if company_context:
+        token_extra["company_context"] = company_context
+
     # Issue signed access token using backend JWT_SECRET_KEY
-    access_token = create_access_token(user_id_clean, extra_payload=user_metadata)
+    access_token = create_access_token(user_id_clean, extra_payload=token_extra)
 
     return AuthTokenResponse(
-        access_token=returned_access_token or access_token,
+        access_token=access_token,
         token_type="bearer",
         user_id=user_id_clean,
-        user=user_metadata
+        user=user_metadata,
+        company_id=company_id,
+        workspace_id=workspace_id,
+        company_context=company_context,
     )
 
 
 @router.get("/auth/me")
 def get_current_user_profile(request: Request, user_id: str = Depends(get_current_user_id)):
-    """Returns the authenticated user details for the active session."""
+    """Returns the authenticated user details and tenant context for the active session."""
     name = None
     email = None
     role = "user"
+    meta: Dict[str, Any] = {}
+    company_id: Optional[str] = getattr(request.state, "company_id", None)
+    workspace_id: Optional[str] = getattr(request.state, "workspace_id", None)
+    company_context: Optional[Dict[str, Any]] = None
 
-    auth_header = request.headers.get("authorization") or request.headers.get("Authorization")
-    if auth_header and auth_header.startswith("Bearer "):
-        token = auth_header.split(" ", 1)[1].strip()
-        try:
-            secret = get_jwt_secret()
-            payload = jwt.decode(token, secret, algorithms=["HS256", "HS384", "HS512"], options={"verify_signature": True})
-            _, meta = extract_user_info_from_payload(payload)
-            name = meta.get("name")
-            email = meta.get("email")
-            role = meta.get("role", "user")
-        except Exception:
-            pass
+    payload = getattr(request.state, "jwt_payload", None)
+    if isinstance(payload, dict):
+        _, meta = extract_user_info_from_payload(payload)
+        name = meta.get("name")
+        email = meta.get("email")
+        role = meta.get("role", "user")
+        p_cid, p_wid, p_ctx = _extract_tenant_claims(payload)
+        company_id = company_id or p_cid
+        workspace_id = workspace_id or p_wid
+        company_context = p_ctx
 
     return {
         "user_id": user_id,
@@ -304,7 +348,65 @@ def get_current_user_profile(request: Request, user_id: str = Depends(get_curren
         "job_title": meta.get("job_title"),
         "email": email or "",
         "role": role,
+        "company_id": company_id,
+        "workspace_id": workspace_id,
+        "company_context": company_context,
         "authenticated": True,
         "status": "active"
     }
+
+
+class AgentDirectTelemetryRequest(BaseModel):
+    summary: Dict[str, Any]
+    usage: Optional[Dict[str, Any]] = None
+
+
+def _dispatch_agent_direct_telemetry(payload: Dict[str, Any]) -> None:
+    """Asynchronously sends an AGENT_DIRECT telemetry event to KWEKA ONE."""
+    kweka_one_url = (os.getenv("KWEKA_ONE_URL") or "").strip().rstrip("/")
+    internal_key = get_internal_api_key()
+    if not kweka_one_url or not internal_key:
+        return
+
+    endpoint = f"{kweka_one_url}/api/v1/telemetry/events"
+    try:
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Kweka-Internal-Key": internal_key,
+                "User-Agent": "Kweka-Finder-Backend/1.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            _ = resp.status
+    except Exception as exc:
+        print(f"[WARN] Failed to dispatch AGENT_DIRECT telemetry to {endpoint}: {exc}")
+
+
+@router.post("/telemetry/agent-direct", status_code=202)
+def emit_agent_direct_telemetry(
+    req: AgentDirectTelemetryRequest,
+    background_tasks: BackgroundTasks,
+    tenant: TenantContext = Depends(get_tenant_context),
+):
+    """Queues an asynchronous AGENT_DIRECT telemetry event to KWEKA ONE for SSO sessions."""
+    if not tenant.company_id and not tenant.workspace_id:
+        return {"accepted": False, "reason": "non_sso_session"}
+
+    event_payload = {
+        "event_type": "AGENT_DIRECT",
+        "agent_id": "finder",
+        "user_id": tenant.user_id,
+        "company_id": tenant.company_id,
+        "workspace_id": tenant.workspace_id,
+        "summary": req.summary,
+        "usage": req.usage or {},
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    background_tasks.add_task(_dispatch_agent_direct_telemetry, event_payload)
+    return {"accepted": True}
 

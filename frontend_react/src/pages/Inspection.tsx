@@ -27,6 +27,7 @@ import {
 import { getModels, activateModel, getModelVersions } from '../api/models';
 import { runInspection, retryVlmAnalysis, retryInstanceVlmAnalysis } from '../api/inspections';
 import { createInspectionRun, getInspectionRun } from '../api/runs';
+import { emitAgentDirectTelemetry } from '../api/auth';
 
 import { submitFeedback } from '../api/feedback';
 import { getStorageUrl } from '../api/client';
@@ -286,6 +287,21 @@ export const Inspection: React.FC = () => {
         updateBatchFromRun(runResult, true);
         setProcessedCount(runResult.completed_images || testFileItems.length);
         setIsProcessingBatch(false);
+        emitAgentDirectTelemetry(
+          {
+            run_id: runId,
+            model_id: selectedModelId,
+            inspection_mode: inspectionMode,
+            status: runResult.status,
+            total_images: runResult.total_images || files.length,
+            pass_count: runResult.pass_count || 0,
+            reject_count: runResult.reject_count || 0,
+            error_count: runResult.error_count || 0,
+          },
+          {
+            images_processed: runResult.completed_images || files.length,
+          }
+        );
         return;
       }
 
@@ -303,6 +319,21 @@ export const Inspection: React.FC = () => {
           if (isFinished) {
             stopPolling();
             setIsProcessingBatch(false);
+            emitAgentDirectTelemetry(
+              {
+                run_id: runId,
+                model_id: selectedModelId,
+                inspection_mode: inspectionMode,
+                status: runUpdate.status,
+                total_images: runUpdate.total_images || files.length,
+                pass_count: runUpdate.pass_count || 0,
+                reject_count: runUpdate.reject_count || 0,
+                error_count: runUpdate.error_count || 0,
+              },
+              {
+                images_processed: runUpdate.completed_images || files.length,
+              }
+            );
           }
         } catch (pollErr: any) {
           console.warn('Inspection run polling error:', pollErr);
@@ -404,6 +435,19 @@ export const Inspection: React.FC = () => {
             )
           );
         }
+        emitAgentDirectTelemetry(
+          {
+            run_id: runId,
+            model_id: selectedModelId,
+            inspection_mode: inspectionMode,
+            status: singleRun.status,
+            total_images: 1,
+            pass_count: singleRun.pass_count || 0,
+            reject_count: singleRun.reject_count || 0,
+            error_count: singleRun.error_count || 0,
+          },
+          { images_processed: 1 }
+        );
         return;
       }
 

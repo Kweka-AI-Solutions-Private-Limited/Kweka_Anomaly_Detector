@@ -26,6 +26,7 @@ from services.patchcore_service import run_patchcore_inference
 from services.instance_detection_service import detect_and_crop_instances
 from services.model_service import get_model, get_model_version
 from services.vlm_service import analyze_inspection_evidence, get_gemini_api_key
+from api.deps import build_tenant_filter, tenant_fields
 
 
 
@@ -41,12 +42,14 @@ def run_inspection(
     db: Database,
     model_id: str,
     upload_file: UploadFile,
-    user_id: Optional[str] = "usr_default",
+    user_id: Optional[str] = None,
     threshold_override: Optional[float] = None,
     inspection_mode: str = "single_image",
     min_instance_area: int = MIN_INSTANCE_AREA,
     max_instances: int = MAX_INSTANCES,
-    run_id: Optional[str] = None
+    run_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Main inspection routing entrypoint.
@@ -62,7 +65,9 @@ def run_inspection(
             threshold_override=threshold_override,
             min_instance_area=min_instance_area,
             max_instances=max_instances,
-            run_id=run_id
+            run_id=run_id,
+            company_id=company_id,
+            workspace_id=workspace_id,
         )
     else:
         return run_single_image_inspection(
@@ -71,7 +76,9 @@ def run_inspection(
             upload_file=upload_file,
             user_id=user_id,
             threshold_override=threshold_override,
-            run_id=run_id
+            run_id=run_id,
+            company_id=company_id,
+            workspace_id=workspace_id,
         )
 
 
@@ -79,15 +86,17 @@ def run_single_image_inspection(
     db: Database,
     model_id: str,
     upload_file: UploadFile,
-    user_id: Optional[str] = "usr_default",
+    user_id: Optional[str] = None,
     threshold_override: Optional[float] = None,
-    run_id: Optional[str] = None
+    run_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    PIPELINE A â€” Single Product Image Inspection.
+    PIPELINE A — Single Product Image Inspection.
     Evaluates one uploaded product test image using the shared PatchCore anomaly engine.
     """
-    model = get_model(db, model_id, user_id=user_id)
+    model = get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     model_status = (model.get("status") or "").lower()
     if model_status != "active":
@@ -100,7 +109,7 @@ def run_single_image_inspection(
         raise HTTPException(status_code=400, detail=f"Model '{model_id}' does not have an active model version. Build a version first.")
 
     active_version_id = str(model["active_version_id"])
-    version = get_model_version(db, model_id, active_version_id, user_id=user_id)
+    version = get_model_version(db, model_id, active_version_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     # Validate threshold_override if provided
     if threshold_override is not None:
@@ -130,7 +139,7 @@ def run_single_image_inspection(
     )
 
     data = insp_doc.model_dump()
-    data["user_id"] = user_id or "usr_default"
+    data.update(tenant_fields(user_id=user_id, company_id=company_id, workspace_id=workspace_id))
     res = db.ad_inspections.insert_one(data)
     inspection_id = str(res.inserted_id)
 
@@ -221,11 +230,13 @@ def run_multi_instance_inspection(
     db: Database,
     model_id: str,
     upload_file: UploadFile,
-    user_id: Optional[str] = "usr_default",
+    user_id: Optional[str] = None,
     threshold_override: Optional[float] = None,
     min_instance_area: int = MIN_INSTANCE_AREA,
     max_instances: int = MAX_INSTANCES,
-    run_id: Optional[str] = None
+    run_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Main entrypoint for Pipeline B (multi-product inspection).
@@ -250,7 +261,7 @@ def run_multi_instance_inspection(
     import time
     start_total_time = time.time()
 
-    model = get_model(db, model_id, user_id=user_id)
+    model = get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
     model_status = (model.get("status") or "").lower()
     if model_status != "active":
         raise HTTPException(
@@ -262,7 +273,7 @@ def run_multi_instance_inspection(
         raise HTTPException(status_code=400, detail=f"Model '{model_id}' does not have an active model version.")
 
     active_version_id = str(model["active_version_id"])
-    version = get_model_version(db, model_id, active_version_id, user_id=user_id)
+    version = get_model_version(db, model_id, active_version_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     if threshold_override is not None:
         try:
@@ -294,7 +305,7 @@ def run_multi_instance_inspection(
     )
 
     data = insp_doc.model_dump()
-    data["user_id"] = user_id or "usr_default"
+    data.update(tenant_fields(user_id=user_id, company_id=company_id, workspace_id=workspace_id))
     res = db.ad_inspections.insert_one(data)
     inspection_id = str(res.inserted_id)
 
@@ -661,7 +672,7 @@ def normalize_inspection_payload(doc: Dict[str, Any], res_doc: Optional[Dict[str
 
 def get_inspections(
     db: Database,
-    user_id: Optional[str] = "usr_default",
+    user_id: Optional[str] = None,
     model_id: Optional[str] = None,
     model_version_id: Optional[str] = None,
     run_id: Optional[str] = None,
@@ -673,19 +684,16 @@ def get_inspections(
     end_date: Optional[str] = None,
     search: Optional[str] = None,
     skip: int = 0,
-    limit: Optional[int] = None
+    limit: Optional[int] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Returns inspection history list with comprehensive filtering, date range, search, and pagination.
-    Supports user isolation, version isolation, run isolation, and legacy run_id=None data preservation.
+    Supports strict multi-tenant isolation (company_id, workspace_id, user_id).
     """
-    query: Dict[str, Any] = {}
-
-    if user_id:
-        if user_id == "usr_default":
-            query["$or"] = [{"user_id": "usr_default"}, {"user_id": {"$exists": False}}]
-        else:
-            query["user_id"] = user_id
+    tenant_clause = build_tenant_filter(user_id=user_id, company_id=company_id, workspace_id=workspace_id)
+    query: Dict[str, Any] = {**tenant_clause}
 
     if model_id:
         if not ObjectId.is_valid(model_id):
@@ -760,9 +768,9 @@ def get_inspections(
             key = str(r.get("_id"))
             runs_map[key] = r
 
-    # Model map cache for name search & response metadata
+    # Model map cache for name search & response metadata (scoped to tenant)
     model_names: Dict[str, str] = {}
-    for m in db.ad_models.find():
+    for m in db.ad_models.find(tenant_clause):
         model_names[str(m["_id"])] = m.get("name", "")
 
     for doc in cursor_docs:
@@ -852,12 +860,19 @@ def get_inspections(
 
 
 
-def get_inspection(db: Database, inspection_id: str) -> Dict[str, Any]:
-    """Returns detailed inspection record + result."""
+def get_inspection(
+    db: Database,
+    inspection_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Returns detailed inspection record + result within tenant scope."""
     if not ObjectId.is_valid(inspection_id):
         raise HTTPException(status_code=400, detail=f"Invalid inspection_id format '{inspection_id}'.")
 
-    doc = db.ad_inspections.find_one({"_id": ObjectId(inspection_id)})
+    tenant_clause = build_tenant_filter(user_id=user_id, company_id=company_id, workspace_id=workspace_id)
+    doc = db.ad_inspections.find_one({"_id": ObjectId(inspection_id), **tenant_clause})
     if not doc:
         raise HTTPException(status_code=404, detail=f"Inspection with ID '{inspection_id}' not found.")
 
@@ -875,14 +890,16 @@ def submit_feedback(
     corrected_severity: Optional[str] = None,
     comment: Optional[str] = None,
     feedback_type: Optional[str] = None,
-    user_id: Optional[str] = "usr_default"
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Submits structured user feedback for an inspection.
     Validates PASS vs REJECT detection feedback semantics and preserves original prediction snapshots.
     Updates existing feedback record if already submitted to prevent accidental duplicates.
     """
-    insp = get_inspection(db, inspection_id)
+    insp = get_inspection(db, inspection_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
     res_doc = db.ad_inspection_results.find_one({"inspection_id": ObjectId(inspection_id)})
 
     # Handle legacy feedback_type parameter if passed
@@ -944,6 +961,7 @@ def submit_feedback(
     )
 
     data = fb_doc.model_dump()
+    data.update(tenant_fields(user_id=effective_user_id, company_id=company_id, workspace_id=workspace_id))
 
     if existing:
         db.ad_feedback.update_one({"_id": existing["_id"]}, {"$set": data})
@@ -958,9 +976,15 @@ def submit_feedback(
     return data
 
 
-def get_feedback(db: Database, inspection_id: str) -> List[Dict[str, Any]]:
+def get_feedback(
+    db: Database,
+    inspection_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Lists feedback records for a specific inspection."""
-    get_inspection(db, inspection_id)  # Validate 404
+    get_inspection(db, inspection_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)  # Validate 404
     cursor = db.ad_feedback.find({"inspection_id": ObjectId(inspection_id)}).sort("created_at", -1)
     feedbacks = []
     for doc in cursor:
@@ -970,28 +994,28 @@ def get_feedback(db: Database, inspection_id: str) -> List[Dict[str, Any]]:
 
 def get_all_feedback(
     db: Database,
-    user_id: Optional[str] = "usr_default",
+    user_id: Optional[str] = None,
     model_id: Optional[str] = None,
     model_version_id: Optional[str] = None,
     run_id: Optional[str] = None,
-    feedback_type: Optional[str] = None
+    feedback_type: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Returns aggregated feedback records for the Feedback Review Workspace.
-    Supports filtering by user_id, model_id, model_version_id, run_id, and feedback_type.
+    Supports filtering by tenant scope (company_id, workspace_id, user_id), model_id, model_version_id, run_id, and feedback_type.
     """
     and_clauses: List[Dict[str, Any]] = []
+    tenant_clause = build_tenant_filter(user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
-    if user_id:
-        if user_id == "usr_default":
-            and_clauses.append({"$or": [{"user_id": "usr_default"}, {"user_id": {"$exists": False}}]})
-        else:
-            user_insp_ids = [doc["_id"] for doc in db.ad_inspections.find({"user_id": user_id}, {"_id": 1})]
-            all_keys = user_insp_ids + [str(i) for i in user_insp_ids]
-            and_clauses.append({"$or": [
-                {"user_id": user_id},
-                {"inspection_id": {"$in": all_keys}}
-            ]})
+    if tenant_clause:
+        user_insp_ids = [doc["_id"] for doc in db.ad_inspections.find(tenant_clause, {"_id": 1})]
+        all_keys = user_insp_ids + [str(i) for i in user_insp_ids]
+        and_clauses.append({"$or": [
+            tenant_clause,
+            {"inspection_id": {"$in": all_keys}}
+        ]})
 
     if model_id:
         if ObjectId.is_valid(model_id):
@@ -1038,12 +1062,19 @@ def get_all_feedback(
     return feedbacks
 
 
-def retry_vlm_analysis(db: Database, inspection_id: str, force: bool = False) -> Dict[str, Any]:
+def retry_vlm_analysis(
+    db: Database,
+    inspection_id: str,
+    force: bool = False,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Triggers or retries Gemini VLM analysis for an existing REJECT inspection without re-running PatchCore.
     Includes backend concurrency protection ('generating' status lock) and returns cached completed analysis unless forced.
     """
-    insp = get_inspection(db, inspection_id)
+    insp = get_inspection(db, inspection_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
     insp_res_doc = db.ad_inspection_results.find_one({"inspection_id": ObjectId(inspection_id)})
     if not insp_res_doc:
         raise HTTPException(status_code=404, detail=f"No inspection result found for inspection '{inspection_id}'.")
@@ -1111,14 +1142,22 @@ def retry_vlm_analysis(db: Database, inspection_id: str, force: bool = False) ->
     return get_inspection(db, inspection_id)
 
 
-def retry_instance_vlm_analysis(db: Database, inspection_id: str, instance_id: int, force: bool = False) -> Dict[str, Any]:
+def retry_instance_vlm_analysis(
+    db: Database,
+    inspection_id: str,
+    instance_id: int,
+    force: bool = False,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Triggers Gemini VLM analysis specifically for a REJECT instance crop.
     """
     if not ObjectId.is_valid(inspection_id):
         raise HTTPException(status_code=400, detail=f"Invalid inspection_id '{inspection_id}'.")
 
-    insp = get_inspection(db, inspection_id)
+    insp = get_inspection(db, inspection_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
     insp_res_doc = db.ad_inspection_results.find_one({"inspection_id": {"$in": [ObjectId(inspection_id), str(inspection_id)]}})
     if not insp_res_doc:
         raise HTTPException(status_code=404, detail=f"No result found for inspection '{inspection_id}'.")

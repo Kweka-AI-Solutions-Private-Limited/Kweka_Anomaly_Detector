@@ -14,12 +14,20 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
 from db.schemas import ModelGroupSchema
+from api.deps import build_tenant_filter, tenant_fields
 
 
-def validate_group_name(db: Database, name: str, current_group_id: Optional[str] = None) -> str:
+def validate_group_name(
+    db: Database,
+    name: str,
+    current_group_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> str:
     """
     Validates group name presence, whitespace, maximum length (100 chars),
-    and case-insensitive uniqueness against existing model_groups.
+    and case-insensitive uniqueness against existing model_groups within the tenant scope.
     """
     if not name or not name.strip():
         raise HTTPException(status_code=400, detail="Group name is required and cannot be empty or whitespace-only.")
@@ -28,9 +36,10 @@ def validate_group_name(db: Database, name: str, current_group_id: Optional[str]
     if len(trimmed) > 100:
         raise HTTPException(status_code=400, detail="Group name cannot exceed 100 characters.")
 
-    # Case-insensitive duplicate check among group documents in ad_models
+    # Case-insensitive duplicate check among group documents in ad_models within tenant scope
     regex_pattern = f"^{regex_escape(trimmed)}$"
-    query: Dict[str, Any] = {"is_group": True, "name": {"$regex": regex_pattern, "$options": "i"}}
+    tenant_clause = build_tenant_filter(user_id=user_id, company_id=company_id, workspace_id=workspace_id)
+    query: Dict[str, Any] = {**tenant_clause, "is_group": True, "name": {"$regex": regex_pattern, "$options": "i"}}
     if current_group_id and ObjectId.is_valid(current_group_id):
         query["_id"] = {"$ne": ObjectId(current_group_id)}
 
@@ -51,10 +60,12 @@ def create_model_group(
     db: Database,
     name: str,
     description: Optional[str] = None,
-    user_id: Optional[str] = "usr_default"
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Creates a new model group scoped to user_id."""
-    trimmed_name = validate_group_name(db, name)
+    """Creates a new model group scoped to company_id + workspace_id + user_id."""
+    trimmed_name = validate_group_name(db, name, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     doc = ModelGroupSchema(
         name=trimmed_name,
@@ -65,7 +76,7 @@ def create_model_group(
 
     data = doc.model_dump()
     data["is_group"] = True
-    data["user_id"] = user_id or "usr_default"
+    data.update(tenant_fields(user_id=user_id, company_id=company_id, workspace_id=workspace_id))
 
     try:
         res = db.ad_models.insert_one(data)
@@ -78,15 +89,17 @@ def create_model_group(
     return data
 
 
-def get_model_groups(db: Database, user_id: Optional[str] = "usr_default") -> List[Dict[str, Any]]:
+def get_model_groups(
+    db: Database,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """
-    Returns all model groups sorted by name ASC for active user_id, with aggregated model_count
+    Returns all model groups sorted by name ASC for active tenant scope, with aggregated model_count
     excluding deleted models (status == 'deleted').
     """
-    if user_id == "usr_default":
-        user_clause = {"$or": [{"user_id": "usr_default"}, {"user_id": {"$exists": False}}]}
-    else:
-        user_clause = {"user_id": user_id}
+    user_clause = build_tenant_filter(user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     # 1. Single aggregation query for model counts by group_id (excludes status=='deleted' and is_group==True)
     pipeline = [
@@ -109,15 +122,18 @@ def get_model_groups(db: Database, user_id: Optional[str] = "usr_default") -> Li
     return groups
 
 
-def get_model_group(db: Database, group_id: str, user_id: Optional[str] = "usr_default") -> Dict[str, Any]:
+def get_model_group(
+    db: Database,
+    group_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Returns details for a single group including member models list."""
     if not group_id or not ObjectId.is_valid(group_id):
         raise HTTPException(status_code=400, detail=f"Invalid group_id format '{group_id}'.")
 
-    if user_id == "usr_default":
-        user_clause = {"$or": [{"user_id": "usr_default"}, {"user_id": {"$exists": False}}]}
-    else:
-        user_clause = {"user_id": user_id}
+    user_clause = build_tenant_filter(user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     group_query = {**user_clause, "_id": ObjectId(group_id), "is_group": True}
     doc = db.ad_models.find_one(group_query)
@@ -156,16 +172,15 @@ def update_model_group(
     group_id: str,
     name: Optional[str] = None,
     description: Optional[str] = None,
-    user_id: Optional[str] = "usr_default"
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Updates an existing model group's name and/or description."""
     if not group_id or not ObjectId.is_valid(group_id):
         raise HTTPException(status_code=400, detail=f"Invalid group_id format '{group_id}'.")
 
-    if user_id == "usr_default":
-        user_clause = {"$or": [{"user_id": "usr_default"}, {"user_id": {"$exists": False}}]}
-    else:
-        user_clause = {"user_id": user_id}
+    user_clause = build_tenant_filter(user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     group = db.ad_models.find_one({**user_clause, "_id": ObjectId(group_id), "is_group": True})
     if not group:
@@ -174,21 +189,34 @@ def update_model_group(
     updates: Dict[str, Any] = {"updated_at": datetime.now(timezone.utc)}
 
     if name is not None:
-        trimmed_name = validate_group_name(db, name, current_group_id=group_id)
+        trimmed_name = validate_group_name(
+            db,
+            name,
+            current_group_id=group_id,
+            user_id=user_id,
+            company_id=company_id,
+            workspace_id=workspace_id,
+        )
         updates["name"] = trimmed_name
 
     if description is not None:
         updates["description"] = description.strip() if description and description.strip() else None
 
     try:
-        db.ad_models.update_one({"_id": ObjectId(group_id), "is_group": True}, {"$set": updates})
+        db.ad_models.update_one({**user_clause, "_id": ObjectId(group_id), "is_group": True}, {"$set": updates})
     except DuplicateKeyError:
         raise HTTPException(status_code=400, detail="A model group with that name already exists.")
 
-    return get_model_group(db, group_id, user_id=user_id)
+    return get_model_group(db, group_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
 
-def delete_model_group(db: Database, group_id: str, user_id: Optional[str] = "usr_default") -> Dict[str, Any]:
+def delete_model_group(
+    db: Database,
+    group_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """
     Deletes a model group.
     CRITICAL: Unassigns all member models by setting group_id = None.
@@ -197,23 +225,20 @@ def delete_model_group(db: Database, group_id: str, user_id: Optional[str] = "us
     if not group_id or not ObjectId.is_valid(group_id):
         raise HTTPException(status_code=400, detail=f"Invalid group_id format '{group_id}'.")
 
-    if user_id == "usr_default":
-        user_clause = {"$or": [{"user_id": "usr_default"}, {"user_id": {"$exists": False}}]}
-    else:
-        user_clause = {"user_id": user_id}
+    user_clause = build_tenant_filter(user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     group = db.ad_models.find_one({**user_clause, "_id": ObjectId(group_id), "is_group": True})
     if not group:
         raise HTTPException(status_code=404, detail=f"Model group with ID '{group_id}' not found.")
 
-    # 1. Unassign all models belonging to this group
+    # 1. Unassign all models belonging to this group within tenant scope
     db.ad_models.update_many(
-        {"group_id": ObjectId(group_id), "is_group": {"$ne": True}},
+        {**user_clause, "group_id": ObjectId(group_id), "is_group": {"$ne": True}},
         {"$set": {"group_id": None, "updated_at": datetime.now(timezone.utc)}}
     )
 
     # 2. Delete group document
-    db.ad_models.delete_one({"_id": ObjectId(group_id), "is_group": True})
+    db.ad_models.delete_one({**user_clause, "_id": ObjectId(group_id), "is_group": True})
 
     return {
         "message": f"Model group '{group.get('name')}' deleted successfully. Associated models have been ungrouped.",

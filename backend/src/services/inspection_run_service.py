@@ -27,6 +27,7 @@ from services.inspection_service import (
 )
 from services.vlm_service import analyze_inspection_evidence
 from services.notification_service import create_run_notification
+from api.deps import build_tenant_filter, tenant_fields
 
 
 
@@ -67,7 +68,9 @@ def _process_inspection_run_background(
     inspection_mode: str = "single",
     min_instance_area: int = 500,
     max_instances: int = 20,
-    user_id: Optional[str] = "usr_default"
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ):
 
     """
@@ -108,7 +111,9 @@ def _process_inspection_run_background(
                 inspection_mode=inspection_mode,
                 min_instance_area=min_instance_area,
                 max_instances=max_instances,
-                run_id=run_id
+                run_id=run_id,
+                company_id=company_id,
+                workspace_id=workspace_id,
             )
             completed_images += 1
 
@@ -140,7 +145,7 @@ def _process_inspection_run_background(
                         "model_id": ObjectId(model_id) if ObjectId.is_valid(model_id) else model_id,
                         "model_version_id": ObjectId(active_version_id) if ObjectId.is_valid(active_version_id) else active_version_id,
                         "run_id": ObjectId(run_id),
-                        "user_id": user_id or "usr_default",
+                        **tenant_fields(user_id=user_id, company_id=company_id, workspace_id=workspace_id),
                         "inspection_mode": inspection_mode,
                         "status": "failed",
                         "error": str(e),
@@ -229,12 +234,14 @@ def create_inspection_run(
     db: Database,
     model_id: str,
     upload_files: List[UploadFile],
-    user_id: Optional[str] = "usr_default",
+    user_id: Optional[str] = None,
     background_tasks: Optional[BackgroundTasks] = None,
     threshold_override: Optional[float] = None,
     inspection_mode: str = "single",
     min_instance_area: int = 500,
-    max_instances: int = 20
+    max_instances: int = 20,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Creates a batch Inspection Run for multiple test images under an ACTIVE model.
@@ -248,7 +255,7 @@ def create_inspection_run(
         raise HTTPException(status_code=400, detail="At least one test image file must be uploaded for an inspection run.")
 
     # 1. Active Model & Active Version Guard
-    model = get_model(db, model_id, user_id=user_id)
+    model = get_model(db, model_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
     model_status = (model.get("status") or "").lower()
     if model_status != "active":
         raise HTTPException(
@@ -260,7 +267,7 @@ def create_inspection_run(
         raise HTTPException(status_code=400, detail=f"Model '{model_id}' does not have an active model version. Build a version first.")
 
     active_version_id = str(model["active_version_id"])
-    version = get_model_version(db, model_id, active_version_id, user_id=user_id)
+    version = get_model_version(db, model_id, active_version_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     # 2. Assign chronological run_number per model
     run_number = get_next_run_number(db, model_id)
@@ -288,7 +295,7 @@ def create_inspection_run(
     )
 
     run_data = run_doc.model_dump()
-    run_data["user_id"] = user_id or "usr_default"
+    run_data.update(tenant_fields(user_id=user_id, company_id=company_id, workspace_id=workspace_id))
     res = db.ad_inspection_runs.insert_one(run_data)
     run_id = str(res.inserted_id)
 
@@ -305,27 +312,26 @@ def create_inspection_run(
         inspection_mode,
         min_instance_area,
         max_instances,
-        user_id=user_id
+        user_id=user_id,
+        company_id=company_id,
+        workspace_id=workspace_id,
     )
 
     # 6. Fetch updated run document with completed status and inspection results
-    return get_inspection_run(db, run_id, user_id=user_id)
+    return get_inspection_run(db, run_id, user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
 
 def get_inspection_runs(
     db: Database,
-    user_id: Optional[str] = "usr_default",
+    user_id: Optional[str] = None,
     model_id: Optional[str] = None,
     model_version_id: Optional[str] = None,
-    status: Optional[str] = None
+    status: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Lists inspection runs with optional filters ordered newest first."""
-    query: Dict[str, Any] = {}
-    if user_id:
-        if user_id == "usr_default":
-            query["$or"] = [{"user_id": "usr_default"}, {"user_id": {"$exists": False}}]
-        else:
-            query["user_id"] = user_id
+    query: Dict[str, Any] = build_tenant_filter(user_id=user_id, company_id=company_id, workspace_id=workspace_id)
 
     if model_id:
         if not ObjectId.is_valid(model_id):
@@ -348,17 +354,21 @@ def get_inspection_runs(
     return runs
 
 
-def get_inspection_run(db: Database, run_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+def get_inspection_run(
+    db: Database,
+    run_id: str,
+    user_id: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
     """Returns detailed InspectionRun document with metadata and inspection results."""
     if not ObjectId.is_valid(run_id):
         raise HTTPException(status_code=400, detail=f"Invalid run_id format '{run_id}'.")
 
-    query: Dict[str, Any] = {"_id": ObjectId(run_id)}
-    if user_id:
-        if user_id == "usr_default":
-            query["$or"] = [{"user_id": "usr_default"}, {"user_id": {"$exists": False}}]
-        else:
-            query["user_id"] = user_id
+    query: Dict[str, Any] = {
+        "_id": ObjectId(run_id),
+        **build_tenant_filter(user_id=user_id, company_id=company_id, workspace_id=workspace_id),
+    }
 
     doc = db.ad_inspection_runs.find_one(query)
     if not doc:

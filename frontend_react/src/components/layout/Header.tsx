@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Bell, User, Settings, LogOut, ChevronDown, Menu } from 'lucide-react';
+import { Bell, User, Settings, LogOut, ChevronDown, Menu, ArrowLeft } from 'lucide-react';
 import {
   NotificationItem as NotificationModel,
   getNotifications,
@@ -10,7 +10,7 @@ import {
 } from '../../api/notifications';
 import { NotificationPanel } from '../notifications/NotificationPanel';
 
-import { getCurrentUser } from '../../api/auth';
+import { getCurrentUser, getStoredCompanyContext, isSsoSession, clearAuthStorage, CompanyContext } from '../../api/auth';
 
 interface HeaderProps {
   onToggleMobileMenu?: () => void;
@@ -100,6 +100,8 @@ export const Header: React.FC<HeaderProps> = ({ onToggleMobileMenu }) => {
     const storedEmail = localStorage.getItem('user_email');
     return formatUserIdentity(activeId, storedName, storedEmail);
   });
+  const [ssoActive, setSsoActive] = useState<boolean>(() => isSsoSession());
+  const [companyContext, setCompanyContext] = useState<CompanyContext | null>(() => getStoredCompanyContext());
 
   // Listen to local storage or token exchange updates across tabs/events
   useEffect(() => {
@@ -108,6 +110,8 @@ export const Header: React.FC<HeaderProps> = ({ onToggleMobileMenu }) => {
       const storedName = localStorage.getItem('user_name');
       const storedEmail = localStorage.getItem('user_email');
       setUserProfile(formatUserIdentity(activeId, storedName, storedEmail));
+      setSsoActive(isSsoSession());
+      setCompanyContext(getStoredCompanyContext());
     };
 
     window.addEventListener('storage', syncProfile);
@@ -145,6 +149,8 @@ export const Header: React.FC<HeaderProps> = ({ onToggleMobileMenu }) => {
           localStorage.setItem('user_email', res.email);
         }
         setUserProfile(formatUserIdentity(activeId, storedName, storedEmail));
+        setSsoActive(isSsoSession());
+        setCompanyContext(getStoredCompanyContext());
       })
       .catch(() => {
         // Fallback to local storage if me endpoint fails
@@ -334,7 +340,18 @@ export const Header: React.FC<HeaderProps> = ({ onToggleMobileMenu }) => {
       </div>
 
       {/* Right Controls */}
-      <div className="flex items-center space-x-5">
+      <div className="flex items-center space-x-3 sm:space-x-5">
+        {ssoActive && (
+          <a
+            href={companyContext?.return_url || 'https://one.kweka.ai'}
+            className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-brand-200 bg-brand-50 hover:bg-brand-100 text-brand-700 text-xs font-semibold transition-colors shadow-xs"
+            title={companyContext?.company_name ? `Return to ${companyContext.company_name} in KWEKA ONE` : 'Return to KWEKA ONE'}
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Back to KWEKA ONE</span>
+            <span className="sm:hidden">KWEKA ONE</span>
+          </a>
+        )}
         {/* Notifications Dropdown Container */}
         <div className="relative" ref={notifContainerRef}>
           <button
@@ -430,12 +447,7 @@ export const Header: React.FC<HeaderProps> = ({ onToggleMobileMenu }) => {
                   type="button"
                   onClick={() => {
                     setIsProfileOpen(false);
-                    localStorage.removeItem('auth_token');
-                    localStorage.removeItem('token');
-                    localStorage.removeItem('user_id');
-                    localStorage.removeItem('user_name');
-                    localStorage.removeItem('user_email');
-                    localStorage.removeItem('user_profile');
+                    clearAuthStorage();
                     window.location.href = 'https://agents.kweka.ai/login';
                   }}
                   className="w-full text-left px-5 py-2.5 hover:bg-reject-50 text-reject-600 font-semibold text-sm flex items-center space-x-3 transition-colors"

@@ -9,6 +9,7 @@ KPI computation.
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, List
 from bson import ObjectId
+from api.deps import build_tenant_filter
 
 
 def parse_date(date_str: Optional[str]) -> Optional[datetime]:
@@ -25,23 +26,26 @@ def parse_date(date_str: Optional[str]) -> Optional[datetime]:
 
 def get_dashboard_summary(
     db: Any,
-    user_id: Optional[str] = "usr_default",
+    user_id: Optional[str] = None,
     model_id: Optional[str] = None,
     model_version_id: Optional[str] = None,
     start_date: Optional[str] = None,
-    end_date: Optional[str] = None
+    end_date: Optional[str] = None,
+    company_id: Optional[str] = None,
+    workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Returns structured dashboard metrics aggregated across inspections, runs, models, and feedback.
-    Supports user isolation (user_id) and scope filters: model_id, model_version_id, start_date, end_date.
+    Supports strict multi-tenant isolation (company_id, workspace_id, user_id) and scope filters.
     """
-    # 1. Build Query for Inspections & User Scoping
+    # 1. Build Query for Inspections & Tenant Scoping
     query: Dict[str, Any] = {}
-    user_clause: Dict[str, Any] = {}
-
-    if user_id:
-        user_clause = {"user_id": user_id}
-        query.update(user_clause)
+    user_clause: Dict[str, Any] = build_tenant_filter(
+        user_id=user_id,
+        company_id=company_id,
+        workspace_id=workspace_id,
+    )
+    query.update(user_clause)
 
     if model_id and model_id != "all":
         try:

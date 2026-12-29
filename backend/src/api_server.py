@@ -44,7 +44,7 @@ from api.dashboard_router import router as dashboard_router
 from api.notifications_router import router as notifications_router
 from api.leaf_disease_router import router as leaf_disease_router
 from api.auth_router import router as auth_router
-from api.deps import get_current_user_id
+from api.deps import get_current_user_id, get_tenant_context, TenantContext, build_tenant_filter
 
 # Load Environment Variables from backend/.env
 env_path = Path(__file__).resolve().parent.parent / ".env"
@@ -361,10 +361,15 @@ async def legacy_run_inspection(
 
 
 @app.delete("/api/inspections")
-def legacy_delete_inspections(user_id: str = Depends(get_current_user_id)):
+def legacy_delete_inspections(tenant: TenantContext = Depends(get_tenant_context)):
     try:
         db = get_db()
-        result = db.ad_inspections.delete_many({"user_id": user_id})
+        tenant_clause = build_tenant_filter(
+            user_id=tenant.user_id,
+            company_id=tenant.company_id,
+            workspace_id=tenant.workspace_id,
+        )
+        result = db.ad_inspections.delete_many(tenant_clause)
         return {"success": True, "deleted_count": result.deleted_count}
     except Exception as e:
         return {"success": False, "error": str(e)}
@@ -387,17 +392,19 @@ def feedback_alias_endpoint(
     model_version_id: Optional[str] = Query(None),
     run_id: Optional[str] = Query(None),
     feedback_type: Optional[str] = Query(None),
-    user_id: str = Depends(get_current_user_id),
+    tenant: TenantContext = Depends(get_tenant_context),
     db=Depends(get_db)
 ):
     from services.inspection_service import get_all_feedback
     return get_all_feedback(
         db,
-        user_id=user_id,
+        user_id=tenant.user_id,
         model_id=model_id,
         model_version_id=model_version_id,
         run_id=run_id,
-        feedback_type=feedback_type
+        feedback_type=feedback_type,
+        company_id=tenant.company_id,
+        workspace_id=tenant.workspace_id,
     )
 
 
